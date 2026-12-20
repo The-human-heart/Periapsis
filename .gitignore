@@ -1,0 +1,7 @@
+build/
+preview/
+/Periapsis
+
+# Local build logs and machine-specific desktop shortcut
+/*.log
+/Periapsis.desktop

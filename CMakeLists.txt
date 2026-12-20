@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.20)
+project(Periapsis VERSION 1.9 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Qt6 REQUIRED COMPONENTS OpenGLWidgets)
+find_package(SDL2 REQUIRED CONFIG)
+add_executable(periapsis src/main.cpp src/render.cpp src/gas.cpp)
+set_target_properties(periapsis PROPERTIES OUTPUT_NAME "Periapsis" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+add_custom_command(TARGET periapsis POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE:periapsis>" "${CMAKE_BINARY_DIR}/periapsis"
+  VERBATIM)
+target_link_libraries(periapsis PRIVATE Qt6::OpenGLWidgets SDL2::SDL2)
+target_compile_options(periapsis PRIVATE -Wall -Wextra -Wpedantic)
+enable_testing()
+add_executable(flight_tests src/test.cpp)
+target_link_libraries(flight_tests PRIVATE Qt6::Gui)
+add_test(NAME flight COMMAND flight_tests)

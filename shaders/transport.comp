@@ -1,0 +1,86 @@
+#version 430 core
+layout(local_size_x=128) in;
+struct Packet {vec4 p,v;uvec4 tag;};
+layout(std430,binding=0) buffer Gas {Packet gas[];};
+layout(std430,binding=1) buffer Grid {uvec2 bins[];};
+layout(std430,binding=2) readonly buffer Lookup {vec4 bounds[];};
+layout(std430,binding=3) readonly buffer Hull {vec4 face[];};
+struct Cell {float temp[2];int joules;uint solid;float melt[2];float damage[2];uint node;int fx,fy,fz;};
+layout(std430,binding=4) buffer Surface {Cell wall[];};
+layout(std430,binding=5) buffer Stats {uint emitted,hits,pairs;int loss;uint alive,overflow;int ix,iy,iz,tx,ty,tz;};
+uniform vec4 exitR[16],axisCDF[16];
+uniform vec3 omega;
+uniform float sampleMass;
+uniform int layer,base,seed,emitCount,finalStep;
+const float dt=1./720.;
+uint state;
+float rand01(){
+ state=state*747796405u+2891336453u;
+ uint w=((state>>((state>>28u)+4u))^state)*277803737u;
+ return (float((w>>22u)^w)+.5)/4294967296.;
+}
+vec2 disk(){
+ float phi=6.2831853*rand01();
+ return vec2(cos(phi),sin(phi));
+}
+float rayleigh(){return sqrt(-2.*log(max(1.e-9,rand01())));}
+mat3 basis(vec3 n){
+ vec3 x=normalize(cross(n,abs(n.x)<.8?vec3(1,0,0):vec3(0,1,0)));
+ return mat3(x,cross(n,x),n);
+}
+#include "intersect.glsl"
+void main(){
+ uint id=gl_GlobalInvocationID.x;
+ state=id^(uint(seed)*2654435769u);
+ Packet m=gas[id];
+ if((id+16384u-uint(base))%16384u<uint(emitCount)){
+  atomicAdd(emitted,1u);
+  float pick=rand01()*axisCDF[15].w;
+  int k=0;
+  while(k<15&&axisCDF[k].w<=pick)k++;
+  float speed=length(axisCDF[k].xyz);
+  mat3 frame=basis(axisCDF[k].xyz/speed);
+  vec2 r=disk()*sqrt(rand01());
+  m.p=vec4(exitR[k].xyz+frame*vec3(r*exitR[k].w,.012),8.);
+  vec2 thermal=disk()*rayleigh()*(speed>3300.?430.:680.);
+  float axial=max(speed*.2,speed+310.*disk().x*rayleigh());
+  m.v=vec4(frame*vec3(thermal+.19*speed*r,axial),0.);
+  m.tag.w=uint(k);
+ }else if(m.p.w<=1.){gas[id].p.w=0.;return;}
+ else m.p.w-=1.;
+ float remaining=m.p.w==8.?dt*rand01():dt;
+ m.v.xyz-=2.*cross(omega,m.v.xyz)*remaining;
+ for(int bounce=0;bounce<6;bounce++){
+  vec3 n,d=m.v.xyz*remaining;
+  float t=intersectHull(m.p.xyz,d,n);
+  if(t>1.){m.p.xyz+=d;break;}
+  m.p.xyz+=d*t;
+  ivec3 c=clamp(ivec3(floor(m.p.xyz*8.))+ivec3(48,32,64),ivec3(0),ivec3(95,63,127));
+  int h=c.x+96*(c.y+64*c.z);
+  float sigma=sqrt(296.95*(293.15+wall[h].temp[layer]));
+  vec3 before=m.v.xyz;
+  if(rand01()<.2)m.v.xyz=reflect(before,n);
+  else m.v.xyz=basis(n)*vec3(disk()*rayleigh(),rayleigh())*sigma;
+  m.v.w=1.;
+  float joules=.5*sampleMass*(dot(before,before)-dot(m.v.xyz,m.v.xyz));
+  ivec3 dp=ivec3(round(sampleMass*1000.*(before-m.v.xyz)));
+  atomicAdd(wall[h].fx,dp.x);atomicAdd(wall[h].fy,dp.y);atomicAdd(wall[h].fz,dp.z);
+  atomicAdd(ix,dp.x);atomicAdd(iy,dp.y);atomicAdd(iz,dp.z);
+  atomicAdd(hits,1u);
+  int transfer=int(round(joules));
+  atomicAdd(wall[h].joules,transfer);
+  atomicAdd(loss,transfer);
+  ivec3 angular=ivec3(round(cross(m.p.xyz,sampleMass*1000.*(before-m.v.xyz))));
+  atomicAdd(tx,angular.x);atomicAdd(ty,angular.y);atomicAdd(tz,angular.z);
+  m.p.xyz+=n*.0003;
+  remaining*=1.-t;
+  if(bounce==5)atomicAdd(overflow,1u);
+ }
+ ivec3 c=ivec3(floor(m.p.xyz/.75))+24;
+ if(any(lessThan(c,ivec3(0)))||any(greaterThanEqual(c,ivec3(48)))){gas[id].p.w=0.;return;}
+ uint cell=uint(c.x+48*(c.y+48*c.z));
+ m.tag.x=cell;m.tag.y=atomicExchange(bins[cell].x,id+1u);
+ atomicAdd(bins[cell].y,1u);m.tag.z=state;
+ gas[id]=m;
+ if(finalStep!=0)atomicAdd(alive,1u);
+}

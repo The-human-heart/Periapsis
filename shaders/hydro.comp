@@ -1,0 +1,62 @@
+#version 430 core
+layout(local_size_x=64) in;
+struct Fluid{vec4 pos,vel,state;};
+layout(std430,binding=0) readonly buffer Source{Fluid src[];};
+layout(std430,binding=1) writeonly buffer Dest{Fluid dst[];};
+layout(std430,binding=2) buffer Thermo{vec4 eos[];};
+uniform int count,passIndex,kind;
+uniform float dt;
+const float h=.225, C=1./(3.14159265*h*h*h);
+float W(float q){
+ float t=max(0.,2.-q);
+ return C*(q<1.?1.-1.5*q*q+.75*q*q*q:.25*t*t*t);
+}
+void main(){
+ int i=int(gl_GlobalInvocationID.x);
+ if(i>=count)return;
+ Fluid a=src[i];
+ float gm=kind==2?2./3.:kind==1?.4:2.;
+ if(passIndex==0){
+  float rho=0.;
+  for(int j=0;j<count;j++){
+   vec3 d=a.pos.xyz-src[j].pos.xyz;
+   if(dot(d,d)<4.*h*h)rho+=src[j].pos.w*W(length(d)/h);
+  }
+  // Cold compression of rocky matter plus thermal pressure. No tensile stress.
+  float p=gm*rho*a.vel.w,bulk=0.;
+  if(kind==0){
+   float compression=max(1.,rho/.239);
+   p+=.115*(compression*compression*compression-1.);
+   bulk=1.444*compression*compression;
+  }
+  eos[i]=vec4(rho,p,p/(rho*rho),sqrt((1.+gm)*p/rho+bulk));
+  return;
+ }
+ vec3 acc=vec3(0.);
+ float work=0.;
+ vec4 A=eos[i];
+ for(int j=0;j<count;j++){
+  if(j==i)continue;
+  vec3 r=a.pos.xyz-src[j].pos.xyz;
+  float r2=dot(r,r),m=src[j].pos.w;
+  float inv=inversesqrt(r2+.009);
+  acc-=r*(m*inv*inv*inv);
+  if(r2>=4.*h*h)continue;
+  float dist=sqrt(r2+1.e-12),q=dist/h;
+  float dw=C/h*(q<1.?q*(2.25*q-3.):-.75*(2.-q)*(2.-q));
+  vec3 dv=a.vel.xyz-src[j].vel.xyz;
+  vec4 B=eos[j];
+  float mu=h*min(0.,dot(dv,r))/(r2+.01*h*h);
+  float viscosity=(2.*mu*mu-.5*(A.w+B.w)*mu)*2./(A.x+B.x);
+  vec3 gradient=r*(dw/dist);
+  vec3 force=m*(A.z+B.z+viscosity)*gradient;
+  acc-=force;
+  work+=.5*dot(force,dv);
+ }
+ a.pos.xyz+=dt*(a.vel.xyz+.5*dt*acc);
+ a.vel.xyz+=dt*acc;
+ a.vel.w=max(0.,a.vel.w+dt*work);
+ float radius=clamp(.65*pow(a.pos.w/A.x,1./3.),.055,.25);
+ a.state=vec4(A.xy,radius,clamp((kind==0?.02:.29)+.57*sqrt(a.vel.w),.0,1.));
+ dst[i]=a;
+}

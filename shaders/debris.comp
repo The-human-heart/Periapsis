@@ -1,0 +1,44 @@
+#version 430 core
+layout(local_size_x=128) in;
+layout(std430,binding=2) readonly buffer Lookup {vec4 bounds[];};
+layout(std430,binding=3) readonly buffer Hull {vec4 face[];};
+#include "physics.glsl"
+#include "intersect.glsl"
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ vec4 origin=chips[i].origin;
+ float mass=chips[i].velocity.w;
+ if(mass<=0.)return;
+ vec3 p=origin.xyz,v=chips[i].velocity.xyz;
+ if(time-origin.w>2.5||length(p)>24.){chips[i].velocity.w=0.;return;}
+ const float dt=1./120.;
+ v-=dt*(acceleration+cross(spinAccel,p)+2.*cross(omega,v)+cross(omega,cross(omega,p)));
+ float remaining=dt;
+ for(int b=0;b<4;b++){
+  vec3 n,d=remaining*v;
+  float t=intersectHull(p,d,n);
+  if(t>1.){p+=d;break;}
+  p+=t*d;
+  ivec3 cell=clamp(ivec3(floor(p*8.))+ivec3(48,32,64),ivec3(0),ivec3(95,63,127));
+  int h=cell.x+96*(cell.y+64*cell.z);
+  vec3 before=v;
+  float vn=dot(v,n);
+  vec3 slide=v-vn*n;
+  float e=.42*(1.-wall[h].melt[layer]);
+  v=-e*vn*n+slide*max(0.,1.-.27*(1.+e)*abs(vn)/max(.0001,length(slide)));
+  vec3 impulse=mass*(before-v);
+  ivec3 dp=ivec3(round(1000.*impulse)),dl=ivec3(round(1000.*cross(p,impulse)));
+  atomicAdd(ix,dp.x);atomicAdd(iy,dp.y);atomicAdd(iz,dp.z);
+  atomicAdd(tx,dl.x);atomicAdd(ty,dl.y);atomicAdd(tz,dl.z);
+  float energy=max(0.,.5*mass*(dot(before,before)-dot(v,v)));
+  if(wall[h].solid!=0u){
+   atomicAdd(wall[h].fx,dp.x);atomicAdd(wall[h].fy,dp.y);atomicAdd(wall[h].fz,dp.z);
+   atomicAdd(wall[h].joules,int(round(.75*energy)));
+   atomicAdd(nodes[wall[h].node].impact,int(round(energy*1000.)));
+  }
+  atomicAdd(collisions,1u);atomicAdd(hitEnergy,uint(round(energy*1000.)));
+  p+=n*.0005;remaining*=1.-t;
+ }
+ chips[i].origin.xyz=p;chips[i].velocity.xyz=v;
+ atomicAdd(fragments,1u);
+}

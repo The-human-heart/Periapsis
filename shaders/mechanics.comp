@@ -1,0 +1,113 @@
+#version 430 core
+layout(local_size_x=128) in;
+#include "physics.glsl"
+uniform int iteration;
+uniform vec4 strike;
+uniform vec3 strikeImpulse;
+uniform vec4 mounts[16];
+const float stepTime=1./120.;
+const vec4 young=vec4(70000.,200000.,117000.,205000.);
+const vec4 expansion=vec4(23.,12.,17.,13.)*1.e-6;
+const vec4 thickness=vec4(.009,.004,.003,.005);
+const vec4 strength=vec4(255.,420.,170.,820.);
+const vec4 viscosity=vec4(.0013,.006,.004,.006);
+float elastic(int h){
+ uint m=wall[h].solid-1u;
+ float soften=smoothstep(.35,1.,wall[h].temp[layer]/sheets[m].solidus);
+ return young[m]*(1.-.86*soften)*max(.02,1.-wall[h].damage[layer])*
+        max(.04,1.-wall[h].melt[layer]);
+}
+void main(){
+ uint i=gl_GlobalInvocationID.x;
+ if(i>=uint(nodes.length()))return;
+ int h=int(nodes[i].normal.w),src=iteration%2,dst=1-src;
+ if(wall[h].damage[layer]>=1.){nodes[i].u[dst]=vec4(0);return;}
+ uint m=wall[h].solid-1u;
+ Sheet s=sheets[m];
+ float t=wall[h].temp[layer],fraction=wall[h].melt[layer];
+ float mass=s.mass*dx*dx+float(nodes[i].stock)*1.e-6;
+ ivec3 cell=ivec3(h%96,h/96%64,h/6144);
+ vec3 r=(vec3(cell)+.5-vec3(48,32,64))*dx;
+ vec3 accel=-acceleration-cross(spinAccel,r)-cross(omega,cross(omega,r));
+ vec3 impact=vec3(wall[h].fx,wall[h].fy,wall[h].fz)*.12;
+ vec3 force=mass*accel+impact;
+ if(strike.w>0.){
+  float w=exp(-dot(r-strike.xyz,r-strike.xyz)/.43);
+  force+=strikeImpulse*(w*.72);
+  if(iteration==3){
+   wall[h].joules+=int(min(strike.w*.0008*w,180000.));
+   nodes[i].impact+=int(min(strike.w*.12*w,800000.));
+  }
+ }
+ for(int k=0;k<16;k++)if(int(mounts[k].w)==h)force+=mounts[k].xyz;
+ float E=elastic(h),alpha=expansion[m]*t;
+ vec3 u=nodes[i].u[src].xyz;
+ // A weak elastic backing couples the surface to the underlying frame.
+ vec3 rhs=force,diag=vec3(E*1.e6*thickness[m]*.035);
+ mat3 grad=mat3(0.);
+ vec3 weights=vec3(0.);
+ vec3 normal=nodes[i].normal.xyz;
+ vec3 flow=nodes[i].flow.xyz;
+ if(iteration==3&&fraction>0.){
+  float depth=max(.0001,thickness[m]*fraction*mass/(s.mass*dx*dx));
+  float rho=s.mass/thickness[m];
+  vec3 drive=accel+impact/max(.002,mass)-2.*cross(omega,flow);
+  flow=(flow+stepTime*(drive-normal*dot(normal,drive)))/
+       (1.+stepTime*3.*viscosity[m]/(rho*depth*depth));
+  flow*=min(1.,3.5/max(.001,length(flow)));
+  nodes[i].flow.xyz=flow;
+  nodes[i].history.zw+=flow.xz*stepTime;
+  atomicMax(peakSpeed,floatBitsToUint(length(flow)));
+ }else if(iteration==3)nodes[i].flow.xyz=vec3(0);
+ for(int axis=0;axis<3;axis++)for(int signDir=-1;signDir<=1;signDir+=2){
+  int coord=cell[axis]+signDir;
+  if(coord<0||coord>=ivec3(96,64,128)[axis])continue;
+  int b=h+signDir*ivec3(1,96,6144)[axis];
+  if(wall[b].solid==0u||wall[b].damage[layer]>=1.)continue;
+  uint j=wall[b].node,other=wall[b].solid-1u;
+  vec3 direction=vec3(0);direction[axis]=float(signDir);
+  vec3 v=nodes[j].u[src].xyz;
+  float e2=elastic(b);
+  float k=1.e6*min(thickness[m],thickness[other])*2.*E*e2/(E+e2);
+  vec3 stiffness=k*(.34+.66*abs(direction));
+  float freeStrain=.5*(alpha+expansion[other]*wall[b].temp[layer]);
+  rhs+=stiffness*(v-dx*freeStrain*direction);
+  diag+=stiffness;
+  grad[axis]+=(v-u)*float(signDir)/dx;
+  weights[axis]+=1.;
+  // Upwind liquid transport. Every outgoing parcel has an identical
+  // signed mass and enthalpy entry in the receiving cell.
+  if(iteration==3&&fraction>0.&&m==other){
+   float speed=max(0.,dot(flow,direction));
+   int mg=int(floor(1.e6*mass*fraction*speed*stepTime/dx));
+   if(mg>0){
+    int energy=int(round(float(mg)*1.e-6*(s.cp*s.solidus+s.latent)));
+    atomicAdd(nodes[i].delta,-mg);atomicAdd(nodes[j].delta,mg);
+    atomicAdd(nodes[i].heat,-energy);atomicAdd(nodes[j].heat,energy);
+    atomicAdd(flowMg,uint(mg));
+   }
+  }
+ }
+ nodes[i].u[dst].xyz=mix(u,rhs/diag,.72);
+ if(iteration!=3)return;
+ for(int k=0;k<3;k++){
+  if(weights[k]>0.)grad[k]/=weights[k];
+  else grad[k][k]=alpha;
+ }
+ mat3 strain=.5*(grad+transpose(grad))-mat3(alpha);
+ float traceE=strain[0][0]+strain[1][1]+strain[2][2];
+ const float nu=.3;
+ mat3 stress=E/(1.+nu)*(strain+mat3(traceE*nu/(1.-2.*nu)));
+ vec3 d=vec3(stress[0][0],stress[1][1],stress[2][2]);
+ vec3 tau=vec3(stress[0][1],stress[1][2],stress[2][0]);
+ vec3 diff=d-d.yzx;
+ float trial=sqrt(.5*dot(diff,diff)+3.*dot(tau,tau));
+ float limit=strength[m]*(1.-.88*smoothstep(.32,1.,t/s.solidus))*(1.-.9*fraction);
+ float overload=max(0.,trial/limit-1.);
+ float equivalent=min(trial,limit*(1.+.04*overload));
+ nodes[i].u[dst].w=equivalent;
+ nodes[i].history.x=trial/limit;
+ nodes[i].history.y=min(.004,overload*overload*.000018);
+ if(overload>0.)atomicAdd(yielded,1u);
+ atomicMax(peakStress,floatBitsToUint(equivalent));
+}
